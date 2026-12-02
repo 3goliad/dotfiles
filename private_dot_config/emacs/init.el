@@ -159,8 +159,8 @@
   :ensure t
   :hook ((org-mode . visual-line-mode))
   :custom
-  (org-directory "~/Documents/org")
-  (org-agenda-files '("inbox.org"))
+  (org-directory "~/Work/org")
+  (org-agenda-files '("inbox.org" "tasks.org"))
   :config
   (add-to-list 'org-export-backends 'md)
   (setq org-todo-keywords
@@ -210,6 +210,8 @@
   :ensure nil
   :defer t
   :after org
+  ;; :custom
+  ;; (taskspaces-task-file )
   :bind ([remap project-switch-project] . taskspaces-switch-project))
 
 (use-package highlight-quoted
