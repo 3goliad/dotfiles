@@ -103,6 +103,28 @@ and Org task records are shared.
 Window configurations are preserved per stable task ID while Emacs remains
 alive. Layouts do not need to survive an Emacs restart.
 
+Task state and buffer ownership live in `taskspaces.el`.
+`taskspaces-layout.el` owns saved window configurations,
+`taskspaces-project.el` owns worktrees and project switching, and
+`taskspaces-terminal.el` owns terminal isolation. Layout failures are isolated
+from the active Org task state.
+
+Extensions register through core-provided hooks and registries:
+
+- `taskspaces-task-state-changed-hook`
+- `taskspaces-cleanup-taskspace-hook`
+- `taskspaces-known-taskspace-id-functions`
+- `taskspaces-buffer-owner-functions`
+- `taskspaces-buffer-tag-hook`
+
+Extension failures are reported without changing `taskspaces-active`; later
+extensions continue to run.
+
+The personal package loads `taskspaces-layout.el`,
+`taskspaces-project.el`, and `taskspaces-terminal.el` at the end of
+`taskspaces.el`. Other modules can follow the same registration pattern for
+additional isolation types.
+
 ## Archiving
 
 `taskspaces-archive-task` requires an Org done state and calls Org's standard

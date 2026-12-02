@@ -3,6 +3,9 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'taskspaces)
+(require 'taskspaces-layout)
+(require 'taskspaces-project)
+(require 'taskspaces-terminal)
 
 (ert-deftest taskspaces-test-public-functions-use-prefix ()
   "Public taskspaces functions use the taskspaces- prefix."
@@ -182,6 +185,63 @@
       (taskspaces--activate "test-id")
       (should fresh-called)
       (should-not (gethash "test-id" taskspaces--layouts)))))
+
+(ert-deftest taskspaces-test-layout-error-preserves-active-task ()
+  "A layout isolation failure does not change the active Org task state."
+  (let ((taskspaces-active nil))
+    (cl-letf (((symbol-function 'taskspaces--activate-layout)
+               (lambda (&rest _)
+                 (error "layout switch failed"))))
+      (taskspaces--activate "test-id")
+      (should (equal "test-id" taskspaces-active)))))
+
+(ert-deftest taskspaces-test-state-extension-hook ()
+  "Task state changes dispatch new and previous IDs to extensions."
+  (let ((taskspaces-active nil)
+        (taskspaces-task-state-changed-hook nil)
+        observed)
+    (add-hook 'taskspaces-task-state-changed-hook
+              (lambda (id previous)
+                (setq observed (list id previous))))
+    (taskspaces--activate "test-id")
+    (should (equal '("test-id" nil) observed))))
+
+(ert-deftest taskspaces-test-extension-discovery-and-cleanup ()
+  "Extensions contribute IDs and receive centralized cleanup."
+  (let ((taskspaces-known-taskspace-id-functions nil)
+        (taskspaces-cleanup-taskspace-hook nil)
+        cleaned)
+    (setq taskspaces-known-taskspace-id-functions
+          (list (lambda () '("extension-id"))))
+    (add-hook 'taskspaces-cleanup-taskspace-hook
+              (lambda (id)
+                (setq cleaned id)))
+    (should (member "extension-id"
+                    (taskspaces--known-taskspace-ids)))
+    (taskspaces--run-extension-hook
+     'taskspaces-cleanup-taskspace-hook "extension-id")
+    (should (equal "extension-id" cleaned))))
+
+(ert-deftest taskspaces-test-extension-buffer-owner ()
+  "Buffer ownership dispatch stops at the first extension owner."
+  (let ((taskspaces-buffer-owner-functions
+         (list (lambda (_buffer) "extension-id")
+               (lambda (_buffer) "later-id"))))
+    (should (equal "extension-id"
+                   (taskspaces--extension-buffer-owner
+                    (current-buffer))))))
+
+(ert-deftest taskspaces-test-extension-hook-errors-continue ()
+  "One failing extension hook does not stop later extensions."
+  (let ((taskspaces-task-state-changed-hook nil)
+        called)
+    (add-hook 'taskspaces-task-state-changed-hook
+              (lambda (&rest _) (error "first extension failed")))
+    (add-hook 'taskspaces-task-state-changed-hook
+              (lambda (&rest _) (setq called t)))
+    (taskspaces--run-extension-hook
+     'taskspaces-task-state-changed-hook "test-id" nil)
+    (should called)))
 
 (ert-deftest taskspaces-test-task-records-from-agenda-files ()
   "Work-tagged ID TODOs are discovered from Org agenda files."

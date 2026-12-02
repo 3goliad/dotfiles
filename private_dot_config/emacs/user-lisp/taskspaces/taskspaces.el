@@ -12,7 +12,6 @@
 
 ;;; Code:
 
-(require 'project)
 (require 'seq)
 (require 'subr-x)
 
@@ -23,9 +22,7 @@
 (require 'org-clock)
 
 (defvar consult-buffer-list-function)
-(defvar ghostel--process)
 
-(declare-function ghostel-create "ghostel")
 (declare-function org-clocking-p "org")
 (declare-function org-clock-out "org")
 (declare-function org-clock-in "org")
@@ -37,21 +34,86 @@
 (defvar taskspaces-active nil
   "Stable Org ID of the clocked-in task, or nil.")
 
-(defvar taskspaces--layouts (make-hash-table :test #'equal)
-  "Window configurations keyed by stable task Org ID.")
+(defcustom taskspaces-task-state-changed-hook nil
+  "Hook run after `taskspaces-active` changes.
+Each function receives the new task ID and the previous task ID."
+  :type 'hook
+  :group 'taskspaces)
+
+(defcustom taskspaces-cleanup-taskspace-hook nil
+  "Hook run to clean isolation state for a removed task ID.
+Each function receives the task ID."
+  :type 'hook
+  :group 'taskspaces)
+
+(defcustom taskspaces-known-taskspace-id-functions nil
+  "Functions used to discover IDs owned by taskspace extensions.
+Each function receives no arguments and must return a list of task IDs."
+  :type '(repeat function)
+  :group 'taskspaces)
+
+(defcustom taskspaces-buffer-owner-functions nil
+  "Functions used to determine a task ID from a buffer.
+Each function receives a buffer and may return a task ID, :shared, or nil."
+  :type '(repeat function)
+  :group 'taskspaces)
+
+(defcustom taskspaces-buffer-tag-hook nil
+  "Hook run after a buffer changes major mode.
+Each function receives the buffer to inspect and may tag it for a task."
+  :type 'hook
+  :group 'taskspaces)
+
+(defun taskspaces--run-extension-hook (hook &rest args)
+  "Run HOOK safely, passing ARGS to each extension function.
+An extension error is reported and does not prevent later extensions."
+  (apply
+   #'run-hook-wrapped
+   hook
+   (lambda (function &rest function-args)
+     (condition-case err
+         (apply function function-args)
+       (error
+        (message "Taskspaces extension %S failed: %s"
+                 function
+                 (error-message-string err))))
+     nil)
+   args))
+
+(defun taskspaces--extension-result-ids (functions)
+  "Run each function in FUNCTIONS safely and return its task IDs."
+  (let ((ids nil))
+    (dolist (function functions)
+      (condition-case err
+          (setq ids
+                (append ids
+                        (delq nil
+                              (mapcar (lambda (id)
+                                        (and (stringp id) id))
+                                      (or (funcall function) nil)))))
+        (error
+         (message "Taskspaces extension %S failed: %s"
+                  function
+                  (error-message-string err)))))
+    ids))
+
+(defun taskspaces--extension-buffer-owner (buffer)
+  "Return an extension-defined owner for BUFFER, or nil."
+  (catch 'taskspaces-owner
+    (dolist (function taskspaces-buffer-owner-functions)
+      (condition-case err
+          (let ((owner (funcall function buffer)))
+            (when owner
+              (throw 'taskspaces-owner owner)))
+        (error
+         (message "Taskspaces extension %S failed: %s"
+                  function
+                  (error-message-string err)))))
+    nil))
 
 (defcustom taskspaces-taskspace-directory (expand-file-name "~/Work/taskspaces/")
   "Directory containing one live taskspace per stable task ID."
   :type 'directory)
-
-(defcustom taskspaces-checkout-directory (expand-file-name "~/Work/")
-  "Directory whose layout task worktree paths mirror."
-  :type 'directory)
-
-(defcustom taskspaces-application-modes
-  '(ghostel-mode eshell-mode shell-mode term-mode compilation-mode)
-  "Modes whose non-file buffers belong to the task active when they start."
-  :type '(repeat symbol))
 
 ;;;; Task records
 
@@ -254,20 +316,17 @@
   "Stable task ID owning this buffer, :shared, or nil to infer ownership.")
 (put 'taskspaces--owner 'permanent-local t)
 
-(defvar-local taskspaces--terminal nil
-  "Non-nil in terminals created by `taskspaces-terminal'.")
-(put 'taskspaces--terminal 'permanent-local t)
-
 (defun taskspaces--buffer-owner (buffer)
   "Return the stable task ID owning BUFFER, or nil if it is shared."
   (pcase (buffer-local-value 'taskspaces--owner buffer)
     (:shared nil)
     ('nil
-     (let* ((directory
-             (or (buffer-local-value 'buffer-file-name buffer)
-                 (buffer-local-value 'default-directory buffer)))
-            (owner (taskspaces--directory-owner directory)))
-       owner))
+     (or (taskspaces--extension-buffer-owner buffer)
+         (let* ((directory
+                 (or (buffer-local-value 'buffer-file-name buffer)
+                     (buffer-local-value 'default-directory buffer)))
+                (owner (taskspaces--directory-owner directory)))
+           owner)))
     (owner owner)))
 
 (defun taskspaces--buffer-visible-p (buffer)
@@ -280,10 +339,9 @@
   (seq-filter #'taskspaces--buffer-visible-p (buffer-list)))
 
 (defun taskspaces--tag-application-buffer ()
-  "Associate a newly created application buffer with the active task."
-  (when (and (not buffer-file-name)
-             (derived-mode-p taskspaces-application-modes))
-    (setq taskspaces--owner (or taskspaces-active :shared))))
+  "Let extensions tag the newly created application buffer."
+  (taskspaces--run-extension-hook
+   'taskspaces-buffer-tag-hook (current-buffer)))
 
 (add-hook 'after-change-major-mode-hook #'taskspaces--tag-application-buffer)
 
@@ -293,86 +351,14 @@
 (with-eval-after-load 'consult
   (setq consult-buffer-list-function #'taskspaces--buffer-list))
 
-;;;; Switching and lifecycle
-
-(defun taskspaces--hide-foreign-windows ()
-  "Hide windows owned by tasks other than the active task."
-  (dolist (window (window-list nil 'no-minibuf))
-    (when (window-live-p window)
-      (let ((buffer (ignore-errors (window-buffer window))))
-        (unless (and buffer (taskspaces--buffer-visible-p buffer))
-          (ignore-errors (switch-to-prev-buffer window))
-          (when (window-live-p window)
-            (let ((buffer (ignore-errors (window-buffer window))))
-              (unless (and buffer (taskspaces--buffer-visible-p buffer))
-                (if (and (window-parameter window 'window-side)
-                         (window-live-p (window-main-window))
-                         (not (eq window (window-main-window))))
-                    (ignore-errors (delete-window window))
-                  (when (window-live-p window)
-                    (set-window-buffer window
-                                       (get-scratch-buffer-create))))))))))))
-
-(defun taskspaces--fresh-layout (id)
-  "Create a fresh window layout for stable task ID."
-  (let ((main (window-main-window)))
-    (when (window-live-p main)
-      (select-window main)))
-  (dolist (window (window-list nil 'no-minibuf))
-    (unless (or (not (window-live-p window))
-                (eq window (selected-window)))
-      (ignore-errors (delete-window window))))
-  (let ((directory (taskspaces--ensure-taskspace id)))
-    (switch-to-buffer (if (file-directory-p directory)
-                          (dired-noselect directory)
-                        (get-scratch-buffer-create))
-                      nil t))
-  (taskspaces--goto-task-id id)
-  (org-fold-show-context)
-  (org-fold-show-subtree))
-
-(defun taskspaces--plain-layout ()
-  "Select a plain layout with no active task."
-  (let ((main (window-main-window)))
-    (when (window-live-p main)
-      (select-window main)))
-  (dolist (window (window-list nil 'no-minibuf))
-    (unless (or (not (window-live-p window))
-                (eq window (selected-window)))
-      (ignore-errors (delete-window window))))
-  (switch-to-buffer (get-scratch-buffer-create) nil t))
-
-(defun taskspaces--restore-layout (id layout)
-  "Restore task ID's window LAYOUT if it is still valid.
-Return non-nil if the layout was restored."
-  (when (and layout
-             (frame-live-p (window-configuration-frame layout)))
-    (condition-case nil
-        (let ((restored (set-window-configuration layout)))
-          (if restored
-              t
-            (remhash id taskspaces--layouts)
-            nil))
-      (wrong-type-argument
-       (remhash id taskspaces--layouts)
-       nil))))
+;;;; State and lifecycle
 
 (defun taskspaces--activate (id)
   "Activate stable task ID, or deactivate with nil."
-  (unless (equal taskspaces-active id)
-    (puthash taskspaces-active (current-window-configuration)
-             taskspaces--layouts)
-    (setq taskspaces-active id))
-  (if id
-      (progn
-        (taskspaces--ensure-taskspace id)
-        (let ((layout (gethash id taskspaces--layouts)))
-          (unless (taskspaces--restore-layout id layout)
-            (taskspaces--fresh-layout id))))
-    (let ((layout (gethash nil taskspaces--layouts)))
-      (unless (taskspaces--restore-layout nil layout)
-        (taskspaces--plain-layout))))
-  (taskspaces--hide-foreign-windows))
+  (let ((previous taskspaces-active))
+    (setq taskspaces-active id)
+    (taskspaces--run-extension-hook
+     'taskspaces-task-state-changed-hook id previous)))
 
 (defun taskspaces--sync-active-taskspace ()
   "Synchronize the live taskspace with Org's running clock."
@@ -541,242 +527,24 @@ Return non-nil if the layout was restored."
              "Archive this completed task subtree and tear down its taskspace? ")
         (org-archive-subtree)))))
 
-;;;; Worktrees
-
-(defun taskspaces--git-run (directory args)
-  "Run git ARGS in DIRECTORY and return (STATUS . OUTPUT)."
-  (let ((default-directory directory))
-    (with-temp-buffer
-      (cons (apply #'process-file "git" nil t nil args)
-            (string-trim (buffer-string))))))
-
-(defun taskspaces--git (directory &rest args)
-  "Run git ARGS in DIRECTORY or signal a user-facing error."
-  (pcase-let ((`(,status . ,output)
-               (taskspaces--git-run directory args)))
-    (unless (eq status 0)
-      (user-error "git %s failed: %s" (string-join args " ") output))
-    output))
-
-(defun taskspaces--git-ok-p (directory &rest args)
-  "Return non-nil if git ARGS succeed in DIRECTORY."
-  (eq 0 (car (taskspaces--git-run directory args))))
-
-(defun taskspaces--remote-default-branch (checkout)
-  "Return the remote default branch for CHECKOUT."
-  (let ((remote
-         (cdr (taskspaces--git-run
-               checkout
-               (list "ls-remote" "--symref" "origin" "HEAD"))))
-        (local
-         (taskspaces--git-run
-          checkout
-          (list "symbolic-ref" "--short" "refs/remotes/origin/HEAD"))))
-    (cond
-     ((string-match "^ref: refs/heads/\\(.+\\)\tHEAD$" remote)
-      (match-string 1 remote))
-     ((eq (car local) 0)
-      (string-remove-prefix
-       "origin/"
-       (cdr local)))
-     (t (user-error "Cannot determine the default branch of origin")))))
-
-(defun taskspaces--slug (title)
-  "Convert TITLE to a branch-name slug."
-  (string-trim
-   (replace-regexp-in-string "[^[:alnum:]]+" "-"
-                             (downcase title))
-   "-+" "-+"))
-
-(defun taskspaces--default-branch-name (id)
-  "Return a default branch name for stable task ID."
-  (let* ((record (taskspaces--task-record-by-id id))
-         (issue (and record (plist-get record :issue)))
-         (title (and record (plist-get record :title)))
-         (slug (taskspaces--slug (or title id)))
-         (prefix (if (and issue (not (string-empty-p issue)))
-                     (concat issue "-")
-                   "")))
-    (if (string-empty-p slug)
-        (or issue id)
-      (concat prefix slug))))
-
-(defun taskspaces--worktree-path (id checkout)
-  "Return the task worktree path for ID mirroring CHECKOUT."
-  (let* ((base (file-name-as-directory
-                (expand-file-name taskspaces-checkout-directory)))
-         (relative (if (string-prefix-p base checkout)
-                       (substring checkout (length base))
-                     "")))
-    (when (string-empty-p relative)
-      (setq relative
-            (file-name-nondirectory
-             (directory-file-name checkout))))
-    (file-name-as-directory
-     (expand-file-name relative (taskspaces--task-directory id)))))
-
-(defun taskspaces--add-task-resource (id text)
-  "Append TEXT to task ID's Resources section."
-  (setq text (string-trim text))
-  (when (string-empty-p text)
-    (user-error "Cannot add an empty task resource"))
-  (save-excursion
-    (taskspaces--goto-task-id id)
-    (org-back-to-heading t)
-    (let* ((level (org-current-level))
-           (subtree-end (save-excursion (org-end-of-subtree t t)))
-           (resources nil))
-      (save-excursion
-        (goto-char (line-end-position))
-        (while (and (not resources)
-                    (re-search-forward
-                     "^\\(\\*+\\)[ \t]+Resources[ \t]*$"
-                     subtree-end t))
-          (when (= (length (match-string-no-properties 1))
-                   (1+ level))
-            (setq resources (line-beginning-position)))))
-      (if resources
-          (save-excursion
-            (goto-char resources)
-            (let ((resources-end
-                   (save-excursion (org-end-of-subtree t t))))
-              (unless (re-search-forward (regexp-quote text)
-                                         resources-end t)
-                (goto-char resources-end)
-                (skip-chars-backward "\n\t ")
-                (insert "\n- " text))))
-        (goto-char subtree-end)
-        (unless (bolp)
-          (insert "\n"))
-        (insert (make-string (1+ level) ?*)
-                " Resources\n- " text "\n"))
-      (save-buffer))))
-
-(defun taskspaces--create-worktree (id checkout path)
-  "Create a worktree for task ID at PATH for CHECKOUT."
-  (let* ((target (directory-file-name path))
-         (branch
-          (string-trim
-           (read-string
-            (format "Create %s on branch: "
-                    (abbreviate-file-name target))
-            (taskspaces--default-branch-name id)))))
-    (unless (taskspaces--git-ok-p
-             checkout "check-ref-format" "--branch" branch)
-      (user-error "Invalid branch name: %s" branch))
-    (make-directory (file-name-directory target) t)
-    (if (taskspaces--git-ok-p
-         checkout "show-ref" "--verify" "--quiet"
-         (concat "refs/heads/" branch))
-        (if (y-or-n-p
-             (format "Branch %s exists; use it for the worktree? "
-                     branch))
-            (taskspaces--git checkout "worktree" "add" target branch)
-          (user-error "Worktree not created"))
-      (let ((base (taskspaces--remote-default-branch checkout)))
-        (message "Fetching origin/%s..."  base)
-        (taskspaces--git checkout "fetch" "origin" base)
-        (taskspaces--git checkout "worktree" "add" "--no-track" "-b"
-                         branch
-                         target
-                         (concat  "origin/" base))))
-    (taskspaces--add-task-resource
-     id
-     (format "Worktree: %s (branch %s)"
-             (abbreviate-file-name target)
-             branch))
-    (message "Created worktree %s" (abbreviate-file-name target))))
-
-(defun taskspaces--checkout-roots ()
-  "Return regular project checkout roots outside taskspaces."
-  (let ((taskspaces (taskspaces--taskspace-root)))
-    (seq-remove
-     (lambda (root)
-       (string-prefix-p taskspaces (expand-file-name root)))
-     (mapcar (lambda (root)
-               (file-name-as-directory (expand-file-name root)))
-             (project-known-project-roots)))))
-
-;;;###autoload
-(defun taskspaces-switch-project (checkout)
-  "Visit CHECKOUT's worktree for the clocked task, creating it if needed."
-  (interactive
-   (list (completing-read
-          (if taskspaces-active
-              (format "Project for %s: " taskspaces-active)
-            "Project: ")
-          (taskspaces--checkout-roots)
-          nil t)))
-  (let ((checkout (file-name-as-directory
-                   (expand-file-name checkout))))
-    (project-switch-project
-     (if (not taskspaces-active)
-         checkout
-       (let ((path (taskspaces--worktree-path
-                    taskspaces-active checkout)))
-         (unless (file-directory-p path)
-           (taskspaces--create-worktree
-            taskspaces-active checkout path))
-         path)))))
-
 ;;;; Archive cleanup
 
 (defun taskspaces--known-taskspace-ids ()
-  "Return task IDs that have live layouts or taskspace directories."
+  "Return task IDs reported by core and isolation extensions."
   (let ((ids nil))
-    (maphash (lambda (id _layout)
-               (when id (push id ids)))
-             taskspaces--layouts)
+    (setq ids
+          (append ids
+                  (taskspaces--extension-result-ids
+                   taskspaces-known-taskspace-id-functions)))
     (when taskspaces-active
       (push taskspaces-active ids))
-    (let ((root (taskspaces--taskspace-root)))
-      (when (file-directory-p root)
-        (dolist (name (directory-files root nil "\\`[^.]"))
-          (when (file-directory-p (expand-file-name name root))
-            (push name ids)))))
     (dolist (buffer (buffer-list))
       (when-let* ((owner (taskspaces--buffer-owner buffer)))
         (push owner ids)))
     (delete-dups (delq nil ids))))
 
-(defun taskspaces--remove-task-worktrees (id)
-  "Remove Git worktrees and files under task ID."
-  (let* ((directory (taskspaces--task-directory id))
-         (root (directory-file-name directory)))
-    (when (file-directory-p directory)
-      (dolist (git-marker
-               (directory-files-recursively directory "\\`\\.git\\'" t))
-        (let* ((worktree
-                (if (file-directory-p git-marker)
-                    (directory-file-name
-                     (file-name-directory
-                      (directory-file-name git-marker)))
-                  (directory-file-name
-                   (file-name-directory git-marker))))
-               (base (file-name-as-directory
-                      (expand-file-name taskspaces-checkout-directory)))
-               (relative
-                (when (string-prefix-p
-                       (file-name-as-directory root)
-                       worktree)
-                  (substring
-                   worktree
-                   (length (file-name-as-directory root)))))
-               (checkout
-                (and relative
-                     (expand-file-name relative base))))
-          (when (and checkout
-                     (file-directory-p checkout)
-                     (taskspaces--git-ok-p checkout "rev-parse"
-                                           "--git-dir"))
-            (taskspaces--git-run
-             checkout
-             (list "worktree" "remove" "--force"
-                   (directory-file-name worktree))))))
-      (delete-directory directory t))))
-
 (defun taskspaces--destroy-taskspace (id)
-  "Destroy live buffers, layout, worktrees, and directory for task ID."
+  "Destroy live buffers and ask isolation extensions to clean task ID."
   (when id
     (when (equal taskspaces-active id)
       (when (and (org-clocking-p)
@@ -787,8 +555,8 @@ Return non-nil if the layout was restored."
     (dolist (buffer (buffer-list))
       (when (equal (taskspaces--buffer-owner buffer) id)
         (kill-buffer buffer)))
-    (remhash id taskspaces--layouts)
-    (taskspaces--remove-task-worktrees id)))
+    (taskspaces--run-extension-hook
+     'taskspaces-cleanup-taskspace-hook id)))
 
 (defun taskspaces--cleanup-taskspaces ()
   "Destroy live taskspaces absent from Org agenda files."
@@ -812,55 +580,6 @@ Return non-nil if the layout was restored."
 
 (with-eval-after-load 'org-archive
   (add-hook 'org-archive-hook #'taskspaces--org-archive-hook))
-
-;;;; Terminals
-
-(defconst taskspaces--terminal-display
-  '((display-buffer-reuse-window display-buffer-at-bottom)
-    (window-height . 0.33)))
-
-(defun taskspaces--terminal-buffer ()
-  "Return the active task's live terminal buffer."
-  (seq-find
-   (lambda (buffer)
-     (and (buffer-local-value 'taskspaces--terminal buffer)
-          (equal (taskspaces--buffer-owner buffer) taskspaces-active)
-          (process-live-p
-           (ignore-errors
-             (buffer-local-value 'ghostel--process buffer)))))
-   (buffer-list)))
-
-(defun taskspaces--terminal-directory ()
-  "Return the directory in which to start or find the active terminal."
-  (if (not taskspaces-active)
-      default-directory
-    (let ((project (project-current)))
-      (if (and project
-               (equal (taskspaces--directory-owner (project-root project))
-                      taskspaces-active))
-          (project-root project)
-        (taskspaces--ensure-taskspace taskspaces-active)))))
-
-;;;###autoload
-(defun taskspaces-terminal (&optional new)
-  "Summon or dismiss the active task terminal, or shared terminal.
-With prefix argument NEW, create another terminal."
-  (interactive "P")
-  (let* ((buffer (unless new (taskspaces--terminal-buffer)))
-         (window (and buffer (get-buffer-window buffer))))
-    (cond
-     (window (quit-window nil window))
-     (buffer (pop-to-buffer buffer taskspaces--terminal-display))
-     (t
-      (require 'ghostel)
-      (let ((default-directory (taskspaces--terminal-directory)))
-        (with-current-buffer
-            (ghostel-create
-             (if taskspaces-active
-                 (format "*ghostel %s*" taskspaces-active)
-               "*ghostel*")
-             taskspaces--terminal-display)
-          (setq taskspaces--terminal t)))))))
 
 ;;;; Agenda
 
@@ -899,6 +618,10 @@ With prefix argument NEW, create another terminal."
   "Show work tasks grouped by state."
   (interactive)
   (org-agenda nil "W"))
+
+(require 'taskspaces-layout)
+(require 'taskspaces-project)
+(require 'taskspaces-terminal)
 
 (provide 'taskspaces)
 ;;; taskspaces.el ends here
