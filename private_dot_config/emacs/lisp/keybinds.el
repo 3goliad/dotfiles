@@ -115,13 +115,9 @@
   :prefix 'leader-task-map
   "t" 'taskspaces-show-task
   "a" 'taskspaces-agenda
-  "q" 'taskspaces-close-task
+  "q" 'taskspaces-deactivate
   "s" 'taskspaces-switch-task
   "n" 'taskspaces-new-task
-  "c" 'taskspaces-new-child-task
-  "f" 'taskspaces-finish-task
-  "x" 'taskspaces-archive-task
-  "b" 'taskspaces-block-task
-  "u" 'taskspaces-unblock-task)
+  "c" 'taskspaces-taskify-heading)
 
 (keymap-global-set "C-c t" 'leader-task-map)

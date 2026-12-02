@@ -2,7 +2,11 @@
 
 ;;; Commentary:
 
-;; Git worktrees and project switching isolation for taskspaces.
+;; Project isolation for taskspaces.
+;;
+;; Projects are represented by Git worktrees below a directory reserved for the
+;; task with the stable Org ID.  Switching projects creates or selects the
+;; worktree associated with the task that is global at that time.
 
 ;;; Code:
 
@@ -199,16 +203,6 @@
             taskspaces-active checkout path))
          path)))))
 
-(defun taskspaces-project-known-ids ()
-  "Return task IDs with live task directories."
-  (let ((ids nil)
-        (root (taskspaces--taskspace-root)))
-    (when (file-directory-p root)
-      (dolist (name (directory-files root nil "\\`[^.]"))
-        (when (file-directory-p (expand-file-name name root))
-          (push name ids))))
-    ids))
-
 (defun taskspaces--remove-task-worktrees (id)
   "Remove Git worktrees and files under task ID."
   (let* ((directory (taskspaces--task-directory id))
@@ -245,11 +239,18 @@
                    (directory-file-name worktree))))))
       (delete-directory directory t))))
 
+(defun taskspaces-project-cleanup (present)
+  "Remove task directories whose IDs are absent from PRESENT."
+  (let ((root (taskspaces--taskspace-root)))
+    (when (file-directory-p root)
+      (dolist (name (directory-files root nil "\\`[^.]"))
+        (when (and (file-directory-p (expand-file-name name root))
+                   (not (member name present)))
+          (taskspaces--remove-task-worktrees name))))))
+
 (with-eval-after-load 'taskspaces
-  (add-to-list 'taskspaces-known-taskspace-id-functions
-               #'taskspaces-project-known-ids)
   (add-hook 'taskspaces-cleanup-taskspace-hook
-            #'taskspaces--remove-task-worktrees))
+            #'taskspaces-project-cleanup))
 
 (provide 'taskspaces-project)
 ;;; taskspaces-project.el ends here

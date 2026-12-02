@@ -6,9 +6,16 @@
 
 ;;; Commentary:
 
-;; Org headings are the source of truth for work tasks.  A task is a work-tagged
-;; heading with a stable Org ID.  The running Org clock identifies the active
-;; task; taskspaces add worktrees, buffers, terminals, and layouts.
+;; Taskspaces provide isolated workspaces for Org mode TODO items.
+;;
+;; A task is a TODO heading that can be reached from Org agenda files, carries
+;; the inherited or local :work: tag, and has a non-empty Org ID property.
+;; The stable Org ID identifies the task and the directory reserved for its
+;; taskspace.
+;;
+;; One task is global at a time: it is the current task and its associated TODO
+;; item.  Taskspace modules isolate layouts, projects, terminals, and buffers
+;; around that global state while shared resources remain available.
 
 ;;; Code:
 
@@ -41,27 +48,15 @@ Each function receives the new task ID and the previous task ID."
   :group 'taskspaces)
 
 (defcustom taskspaces-cleanup-taskspace-hook nil
-  "Hook run to clean isolation state for a removed task ID.
-Each function receives the task ID."
+  "Hook run to clean isolation state absent from the Org agenda.
+Each function receives the list of task IDs that are currently present."
   :type 'hook
-  :group 'taskspaces)
-
-(defcustom taskspaces-known-taskspace-id-functions nil
-  "Functions used to discover IDs owned by taskspace extensions.
-Each function receives no arguments and must return a list of task IDs."
-  :type '(repeat function)
   :group 'taskspaces)
 
 (defcustom taskspaces-buffer-owner-functions nil
   "Functions used to determine a task ID from a buffer.
 Each function receives a buffer and may return a task ID, :shared, or nil."
   :type '(repeat function)
-  :group 'taskspaces)
-
-(defcustom taskspaces-buffer-tag-hook nil
-  "Hook run after a buffer changes major mode.
-Each function receives the buffer to inspect and may tag it for a task."
-  :type 'hook
   :group 'taskspaces)
 
 (defun taskspaces--run-extension-hook (hook &rest args)
@@ -80,23 +75,6 @@ An extension error is reported and does not prevent later extensions."
      nil)
    args))
 
-(defun taskspaces--extension-result-ids (functions)
-  "Run each function in FUNCTIONS safely and return its task IDs."
-  (let ((ids nil))
-    (dolist (function functions)
-      (condition-case err
-          (setq ids
-                (append ids
-                        (delq nil
-                              (mapcar (lambda (id)
-                                        (and (stringp id) id))
-                                      (or (funcall function) nil)))))
-        (error
-         (message "Taskspaces extension %S failed: %s"
-                  function
-                  (error-message-string err)))))
-    ids))
-
 (defun taskspaces--extension-buffer-owner (buffer)
   "Return an extension-defined owner for BUFFER, or nil."
   (catch 'taskspaces-owner
@@ -112,7 +90,8 @@ An extension error is reported and does not prevent later extensions."
     nil))
 
 (defcustom taskspaces-taskspace-directory (expand-file-name "~/Work/taskspaces/")
-  "Directory containing one live taskspace per stable task ID."
+  "Directory containing the work resources for tasks.
+Each stable Org task ID has a subdirectory below this directory."
   :type 'directory)
 
 ;;;; Task records
@@ -145,10 +124,9 @@ An extension error is reported and does not prevent later extensions."
                            (or issue id)
                          title)
                 :state state
-                :blocker (org-entry-get nil "BLOCKER")
                 :outline-path (org-get-outline-path t)))))))
 
-(defun taskspaces--active-task-records ()
+(defun taskspaces--work-task-records ()
   "Return work task records from Org agenda files."
   (delq nil
         (org-map-entries
@@ -159,7 +137,7 @@ An extension error is reported and does not prevent later extensions."
 (defun taskspaces--present-task-ids ()
   "Return stable IDs present in Org agenda files."
   (mapcar (lambda (record) (plist-get record :id))
-          (taskspaces--active-task-records)))
+          (taskspaces--work-task-records)))
 
 (defun taskspaces--task-record-by-id (id)
   "Return the work task record for stable ID, or nil."
@@ -192,32 +170,28 @@ An extension error is reported and does not prevent later extensions."
   (let* ((title (plist-get record :title))
          (issue (plist-get record :issue))
          (state (plist-get record :state))
-         (blocker (plist-get record :blocker))
          (outline (plist-get record :outline-path))
          (context (when (> (length outline) 1)
                     (concat "[" (string-join (butlast outline) "/") "] ")))
          (issue-label (if (and issue (not (string-empty-p issue)))
                           (format "%s " issue)
                         "")))
-    (format "%s%s%s [%s]%s"
+    (format "%s%s%s [%s]"
             (or context "")
             issue-label
             title
-            state
-            (if (and blocker (not (string-empty-p blocker)))
-                (format ": %s" blocker)
-              ""))))
+            state)))
 
 (defun taskspaces--read-task-id (prompt &optional exclude)
   "Read a task ID with PROMPT, optionally excluding EXCLUDE."
   (let ((candidates nil))
-    (dolist (record (taskspaces--active-task-records))
+    (dolist (record (taskspaces--work-task-records))
       (let ((id (plist-get record :id)))
         (when (not (equal id exclude))
           (push (cons (taskspaces--candidate-label record) id) candidates))))
     (setq candidates (nreverse candidates))
     (unless candidates
-      (user-error "No active work tasks; use M-x taskspaces-new-task"))
+      (user-error "No work tasks; use M-x taskspaces-new-task"))
     (let* ((choice (completing-read prompt candidates nil t))
            (id (cdr (assoc choice candidates))))
       (or id (user-error "Unknown task: %s" choice)))))
@@ -228,20 +202,7 @@ An extension error is reported and does not prevent later extensions."
     (user-error "Unknown work task: %s" id))
   (org-id-goto id))
 
-;;;; Capture
-
-(defun taskspaces--goto-capture-parent ()
-  "Position the child capture target at its selected parent."
-  (let* ((id (org-capture-get :taskspaces-parent-id))
-         (location (and id (org-id-find id))))
-    (unless (and id (taskspaces--task-record-by-id id))
-      (user-error "Unknown work task parent: %s" id))
-    (pcase location
-      (`(,file . ,position)
-       (set-buffer (find-file-noselect file))
-       (widen)
-       (goto-char position)
-       (org-back-to-heading t)))))
+;;; Task capture
 
 (with-eval-after-load 'org-capture
   (add-to-list
@@ -249,13 +210,6 @@ An extension error is reported and does not prevent later extensions."
    '("w" "Work task" entry
      (file taskspaces-task-file)
      "* TODO %^{Task title} :work:\n:PROPERTIES:\n:ID: %(org-id-new)\n:ISSUE: %^{Issue identifier (optional)}\n:END:\n** Resources\n\n** Notes\n"
-     :unnarrowed t
-     :jump-to-captured t))
-  (add-to-list
-   'org-capture-templates
-   '("c" "Linked child task" entry
-     (file+function taskspaces-task-file taskspaces--goto-capture-parent)
-     "* TODO %^{Child task title} :work:\n:PROPERTIES:\n:ID: %(org-id-new)\n:ISSUE: %^{Issue identifier (optional)}\n:END:\n** Resources\n\n** Notes\n"
      :unnarrowed t
      :jump-to-captured t)))
 
@@ -265,23 +219,23 @@ An extension error is reported and does not prevent later extensions."
   (interactive)
   (org-capture nil "w"))
 
-(defun taskspaces--current-task-reference ()
-  "Return the current task ID, or prompt for a parent task."
-  (save-excursion
-    (save-restriction
-      (widen)
-      (let ((record (taskspaces--task-record-at-point)))
-        (if record
-            (plist-get record :id)
-          (taskspaces--read-task-id "Add child to task: "))))))
-
 ;;;###autoload
-(defun taskspaces-new-child-task ()
-  "Capture a child task beneath the current or selected task."
+(defun taskspaces-taskify-heading ()
+  "Make the TODO heading at point a work task."
   (interactive)
-  (let ((parent-id (taskspaces--current-task-reference)))
-    (org-capture-put :taskspaces-parent-id parent-id)
-    (org-capture nil "c")))
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Point is not in an Org TODO heading"))
+  (org-back-to-heading t)
+  (unless (and (org-at-heading-p)
+               (org-get-todo-state))
+    (user-error "Point is not under a TODO heading"))
+  (org-toggle-tag "work" 'on)
+  (let ((id (org-entry-get nil "ID")))
+    (unless (and id (not (string-empty-p id)))
+      (org-entry-put nil "ID" (org-id-new))))
+  (org-align-tags)
+  (save-buffer)
+  (taskspaces--task-record-at-point))
 
 ;;;; Ownership
 
@@ -312,22 +266,14 @@ An extension error is reported and does not prevent later extensions."
       (when (string-prefix-p root directory)
         (car (split-string (substring directory (length root)) "/" t))))))
 
-(defvar-local taskspaces--owner nil
-  "Stable task ID owning this buffer, :shared, or nil to infer ownership.")
-(put 'taskspaces--owner 'permanent-local t)
-
 (defun taskspaces--buffer-owner (buffer)
   "Return the stable task ID owning BUFFER, or nil if it is shared."
-  (pcase (buffer-local-value 'taskspaces--owner buffer)
-    (:shared nil)
-    ('nil
-     (or (taskspaces--extension-buffer-owner buffer)
-         (let* ((directory
-                 (or (buffer-local-value 'buffer-file-name buffer)
-                     (buffer-local-value 'default-directory buffer)))
-                (owner (taskspaces--directory-owner directory)))
-           owner)))
-    (owner owner)))
+  (or (taskspaces--extension-buffer-owner buffer)
+      (let* ((directory
+              (or (buffer-local-value 'buffer-file-name buffer)
+                  (buffer-local-value 'default-directory buffer)))
+             (owner (taskspaces--directory-owner directory)))
+        owner)))
 
 (defun taskspaces--buffer-visible-p (buffer)
   "Return non-nil if BUFFER is shared or belongs to the active task."
@@ -337,13 +283,6 @@ An extension error is reported and does not prevent later extensions."
 (defun taskspaces--buffer-list ()
   "Return `buffer-list' without other tasks' buffers."
   (seq-filter #'taskspaces--buffer-visible-p (buffer-list)))
-
-(defun taskspaces--tag-application-buffer ()
-  "Let extensions tag the newly created application buffer."
-  (taskspaces--run-extension-hook
-   'taskspaces-buffer-tag-hook (current-buffer)))
-
-(add-hook 'after-change-major-mode-hook #'taskspaces--tag-application-buffer)
 
 (modify-all-frames-parameters
  '((buffer-predicate . taskspaces--buffer-visible-p)))
@@ -365,8 +304,16 @@ An extension error is reported and does not prevent later extensions."
   (let ((record (taskspaces--clocked-task-record)))
     (taskspaces--activate (and record (plist-get record :id)))))
 
+(defun taskspaces--after-clock-out ()
+  "Save owned buffers and synchronize the taskspace after Org clocks out."
+  (let ((id taskspaces-active))
+    (save-some-buffers
+     nil (lambda ()
+           (equal (taskspaces--buffer-owner (current-buffer)) id)))
+    (taskspaces--sync-active-taskspace)))
+
 (add-hook 'org-clock-in-hook #'taskspaces--sync-active-taskspace)
-(add-hook 'org-clock-out-hook #'taskspaces--sync-active-taskspace)
+(add-hook 'org-clock-out-hook #'taskspaces--after-clock-out)
 (add-hook 'org-clock-cancel-hook #'taskspaces--sync-active-taskspace)
 
 (run-at-time 0 nil #'taskspaces--sync-active-taskspace)
@@ -380,34 +327,6 @@ An extension error is reported and does not prevent later extensions."
       (taskspaces--goto-task-id taskspaces-active)
     (taskspaces-switch-task)))
 
-(defun taskspaces--leave (prompt-for-blocker)
-  "Clock out the active task and preserve its taskspace."
-  (let ((id taskspaces-active))
-    (when (org-clocking-p)
-      (org-clock-out nil t))
-    (when (not (org-clocking-p))
-      (taskspaces--activate nil))
-    (save-some-buffers
-     nil (lambda ()
-           (equal (taskspaces--buffer-owner (current-buffer)) id)))
-    (when prompt-for-blocker
-      (let ((record (taskspaces--task-record-by-id id)))
-        (when (and record
-                   (y-or-n-p
-                    (format "Mark %s blocked? "
-                            (or (plist-get record :issue) id))))
-          (save-excursion
-            (taskspaces--goto-task-id id)
-            (let ((blocker
-                   (string-trim
-                    (read-string "Blocker (optional): "
-                                 (org-entry-get nil "BLOCKER")))))
-              (org-todo "WAIT")
-              (if (string-empty-p blocker)
-                  (org-entry-delete nil "BLOCKER")
-                (org-entry-put nil "BLOCKER" blocker))
-              (save-buffer))))))))
-
 ;;;###autoload
 (defun taskspaces-switch-task ()
   "Switch taskspaces by clocking in a selected work task."
@@ -420,8 +339,6 @@ An extension error is reported and does not prevent later extensions."
       (if (equal id taskspaces-active)
           (message "Task is already active: %s"
                    (taskspaces--candidate-label record))
-        (when taskspaces-active
-          (taskspaces--leave t))
         (save-excursion
           (taskspaces--goto-task-id id)
           (org-clock-in nil))
@@ -432,138 +349,30 @@ An extension error is reported and does not prevent later extensions."
                      "No active task")))))))
 
 ;;;###autoload
-(defun taskspaces-close-task ()
-  "Clock out and return to shared buffers."
+(defun taskspaces-deactivate ()
+  "Deactivate the global task by clocking it out."
   (interactive)
   (taskspaces--require-active)
-  (taskspaces--leave nil))
-
-;;;###autoload
-(defun taskspaces-block-task ()
-  "Mark the current work task WAIT and optionally record a BLOCKER."
-  (interactive)
-  (let* ((record (or (and taskspaces-active
-                          (taskspaces--task-record-by-id taskspaces-active))
-                     (save-excursion
-                       (taskspaces--task-record-at-point))))
-         (id (and record (plist-get record :id))))
-    (unless id
-      (user-error "Point is not in an active work task"))
-    (when (and (org-clocking-p)
-               (equal (plist-get (taskspaces--clocked-task-record) :id) id))
-      (org-clock-out nil t))
-    (save-excursion
-      (taskspaces--goto-task-id id)
-      (let ((blocker
-             (string-trim
-              (read-string "Blocker (optional): "
-                           (org-entry-get nil "BLOCKER")))))
-        (org-todo "WAIT")
-        (if (string-empty-p blocker)
-            (org-entry-delete nil "BLOCKER")
-          (org-entry-put nil "BLOCKER" blocker))
-        (save-buffer)))))
-
-;;;###autoload
-(defun taskspaces-unblock-task ()
-  "Clear a task's BLOCKER and return it to TODO."
-  (interactive)
-  (let* ((id (if (and taskspaces-active
-                      (taskspaces--task-record-by-id taskspaces-active))
-                 taskspaces-active
-               (let ((record (save-excursion
-                               (taskspaces--task-record-at-point))))
-                 (and record (plist-get record :id)))))
-         (record (and id (taskspaces--task-record-by-id id))))
-    (unless record
-      (user-error "Point is not in an active work task"))
-    (save-excursion
-      (taskspaces--goto-task-id id)
-      (org-entry-delete nil "BLOCKER")
-      (org-todo "TODO")
-      (save-buffer))))
-
-;;;###autoload
-(defun taskspaces-finish-task ()
-  "Mark the current work task DONE and clock out if needed."
-  (interactive)
-  (let* ((record (save-excursion
-                   (taskspaces--task-record-at-point)))
-         (id (and record (plist-get record :id))))
-    (unless id
-      (setq id taskspaces-active)
-      (setq record (and id (taskspaces--task-record-by-id id))))
-    (unless record
-      (user-error "Point is not in an active work task"))
-    (when (and (org-clocking-p)
-               (equal (plist-get (taskspaces--clocked-task-record) :id) id))
-      (org-clock-out nil t))
-    (save-excursion
-      (taskspaces--goto-task-id id)
-      (org-entry-delete nil "BLOCKER")
-      (org-todo "DONE")
-      (save-buffer))
-    (message "Task done; use M-x taskspaces-archive-task to archive")))
-
-;;;###autoload
-(defun taskspaces-archive-task ()
-  "Archive the current DONE task with Org's standard behavior."
-  (interactive)
-  (let* ((record (save-excursion
-                   (taskspaces--task-record-at-point)))
-         (id (and record (plist-get record :id))))
-    (unless id
-      (setq id taskspaces-active)
-      (setq record (and id (taskspaces--task-record-by-id id))))
-    (unless record
-      (user-error "Point is not in an active work task"))
-    (unless (save-excursion
-              (taskspaces--goto-task-id id)
-              (org-entry-is-done-p))
-      (user-error "Finish the task before archiving it"))
-    (save-excursion
-      (taskspaces--goto-task-id id)
-      (when (y-or-n-p
-             "Archive this completed task subtree and tear down its taskspace? ")
-        (org-archive-subtree)))))
+  (org-clock-out nil t))
 
 ;;;; Archive cleanup
-
-(defun taskspaces--known-taskspace-ids ()
-  "Return task IDs reported by core and isolation extensions."
-  (let ((ids nil))
-    (setq ids
-          (append ids
-                  (taskspaces--extension-result-ids
-                   taskspaces-known-taskspace-id-functions)))
-    (when taskspaces-active
-      (push taskspaces-active ids))
-    (dolist (buffer (buffer-list))
-      (when-let* ((owner (taskspaces--buffer-owner buffer)))
-        (push owner ids)))
-    (delete-dups (delq nil ids))))
-
-(defun taskspaces--destroy-taskspace (id)
-  "Destroy live buffers and ask isolation extensions to clean task ID."
-  (when id
-    (when (equal taskspaces-active id)
-      (when (and (org-clocking-p)
-                 (equal (plist-get (taskspaces--clocked-task-record) :id)
-                        id))
-        (org-clock-out nil t))
-      (taskspaces--activate nil))
-    (dolist (buffer (buffer-list))
-      (when (equal (taskspaces--buffer-owner buffer) id)
-        (kill-buffer buffer)))
-    (taskspaces--run-extension-hook
-     'taskspaces-cleanup-taskspace-hook id)))
 
 (defun taskspaces--cleanup-taskspaces ()
   "Destroy live taskspaces absent from Org agenda files."
   (let ((present (taskspaces--present-task-ids)))
-    (dolist (id (taskspaces--known-taskspace-ids))
-      (unless (member id present)
-        (taskspaces--destroy-taskspace id)))))
+    (when (and taskspaces-active
+               (not (member taskspaces-active present)))
+      (if (and (org-clocking-p)
+               (equal (plist-get (taskspaces--clocked-task-record) :id)
+                      taskspaces-active))
+          (org-clock-out nil t)
+        (taskspaces--sync-active-taskspace)))
+    (dolist (buffer (buffer-list))
+      (when-let* ((owner (taskspaces--buffer-owner buffer)))
+        (unless (member owner present)
+          (kill-buffer buffer))))
+    (taskspaces--run-extension-hook
+     'taskspaces-cleanup-taskspace-hook present)))
 
 (defun taskspaces--org-archive-hook ()
   "Clock out and schedule cleanup after a subtree is archived."
@@ -584,7 +393,7 @@ An extension error is reported and does not prevent later extensions."
 ;;;; Agenda
 
 (defun taskspaces--agenda-prefix ()
-  "Return an active or outline-context prefix for an agenda entry."
+  "Return a global-task or outline-context prefix for an agenda entry."
   (let* ((marker (or (get-text-property (point) 'org-hd-marker)
                      (get-text-property (point) 'org-marker)))
          (buffer (and marker (marker-buffer marker))))

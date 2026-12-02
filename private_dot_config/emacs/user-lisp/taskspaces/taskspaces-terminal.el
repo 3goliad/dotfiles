@@ -2,7 +2,10 @@
 
 ;;; Commentary:
 
-;; Ghostel terminal isolation for taskspaces.
+;; Terminal isolation for taskspaces.
+;;
+;; Terminal buffers belong to the task that is global when they are created.
+;; They are isolated together with the task's layout and project resources.
 
 ;;; Code:
 
@@ -17,26 +20,9 @@
 
 (defvar taskspaces-active)
  
-(defcustom taskspaces-application-modes
-  '(ghostel-mode eshell-mode shell-mode term-mode compilation-mode)
-  "Modes whose non-file buffers belong to the task active when they start."
-  :type '(repeat symbol)
-  :group 'taskspaces)
-
 (defvar-local taskspaces--terminal nil
   "Non-nil in terminals created by `taskspaces-terminal'.")
 (put 'taskspaces--terminal 'permanent-local t)
-
-(defun taskspaces-terminal-tag-buffer (buffer)
-  "Tag an application BUFFER for the active task."
-  (with-current-buffer buffer
-    (when (and (not buffer-file-name)
-               (derived-mode-p taskspaces-application-modes))
-      (setq taskspaces--owner (or taskspaces-active :shared)))))
-
-(with-eval-after-load 'taskspaces
-  (add-hook 'taskspaces-buffer-tag-hook
-            #'taskspaces-terminal-tag-buffer))
 
 (defconst taskspaces--terminal-display
   '((display-buffer-reuse-window display-buffer-at-bottom)

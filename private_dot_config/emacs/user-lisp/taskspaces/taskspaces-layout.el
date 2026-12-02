@@ -2,8 +2,11 @@
 
 ;;; Commentary:
 
-;; Window-layout isolation for taskspaces.  This module does not own or change
-;; the active Org task state.
+;; Window-layout isolation for taskspaces.
+;;
+;; Layouts are preserved separately for the task that is global at a time.
+;; Each layout records window state for the task's stable Org ID.  This module
+;; neither identifies tasks nor changes the current global task.
 
 ;;; Code:
 
@@ -95,17 +98,16 @@ Return non-nil if the layout was restored."
         (taskspaces--plain-layout))))
   (taskspaces--hide-foreign-windows))
 
-(defun taskspaces-layout-known-ids ()
-  "Return task IDs with live layout state."
-  (let ((ids nil))
-    (maphash (lambda (id _layout)
-               (when id (push id ids)))
-             taskspaces--layouts)
-    ids))
-
 (defun taskspaces-layout-forget (id)
   "Forget the saved window layout for ID."
   (remhash id taskspaces--layouts))
+
+(defun taskspaces-layout-cleanup (present)
+  "Forget layouts whose task IDs are absent from PRESENT."
+  (maphash (lambda (id _layout)
+             (when (and id (not (member id present)))
+               (remhash id taskspaces--layouts)))
+           taskspaces--layouts))
 
 (defun taskspaces-layout-on-task-state-change (id previous)
   "Apply window layout isolation after task state changes."
@@ -114,10 +116,8 @@ Return non-nil if the layout was restored."
 (with-eval-after-load 'taskspaces
   (add-hook 'taskspaces-task-state-changed-hook
             #'taskspaces-layout-on-task-state-change)
-  (add-to-list 'taskspaces-known-taskspace-id-functions
-               #'taskspaces-layout-known-ids)
   (add-hook 'taskspaces-cleanup-taskspace-hook
-            #'taskspaces-layout-forget))
+            #'taskspaces-layout-cleanup))
 
 (provide 'taskspaces-layout)
 ;;; taskspaces-layout.el ends here
